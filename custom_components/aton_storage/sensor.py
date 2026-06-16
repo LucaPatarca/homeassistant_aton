@@ -18,7 +18,9 @@ from homeassistant.components.sensor import (
     SensorStateClass,
 )
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.const import PERCENTAGE, POWER_WATT, ENERGY_WATT_HOUR
+from homeassistant.const import PERCENTAGE
+POWER_WATT = "W"
+ENERGY_WATT_HOUR = "Wh"
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.typing import DiscoveryInfoType
@@ -43,8 +45,7 @@ async def async_setup_entry(
     id_impianto = config.data["id_impianto"]
     api = await hass.async_add_executor_job(AtonAPI, username, sn, id_impianto)
     api.cookies = config.data["cookies"]
-    coordinator = ApiCoordinator(hass, api)
-
+    coordinator = ApiCoordinator(hass, api, config)
     add_entities(
         [
             # power
@@ -76,17 +77,17 @@ async def async_setup_entry(
 class ApiCoordinator(DataUpdateCoordinator):
     """My custom coordinator."""
 
-    def __init__(self, hass: HomeAssistant | None, api: AtonAPI) -> None:
+    def __init__(self, hass: HomeAssistant | None, api: AtonAPI, config_entry: ConfigEntry) -> None:
         """Initialize my coordinator."""
         super().__init__(
             hass,
             _LOGGER,
-            # Name of the data. For logging purposes.
             name="Aton Storage",
-            # Polling interval. Will only be polled if there are subscribers.
             update_interval=timedelta(seconds=api.interval),
         )
         self.api = api
+        self._password = config_entry.data.get("password")
+        self.config_entry = config_entry
 
     async def _async_update_data(self):
         """Fetch data from API endpoint.
@@ -100,9 +101,26 @@ class ApiCoordinator(DataUpdateCoordinator):
             async with async_timeout.timeout(self.api.interval):
                 return await self.hass.async_add_executor_job(self.api.fetch_data)
         except NoAuth as err:
-            # Raising ConfigEntryAuthFailed will cancel future updates
-            # and start a config flow with SOURCE_REAUTH (async_step_reauth)
-            raise ConfigEntryAuthFailed(err) from err
+            _LOGGER.warning("Aton Storage session expired, attempting auto-relogin")
+            try:
+                if self._password:
+                    success = await self.hass.async_add_executor_job(
+                        self.api.authenticate, self.api.username, self._password
+                    )
+                    if success:
+                        _LOGGER.info("Aton Storage auto-relogin successful")
+                        new_data = dict(self.config_entry.data)
+                        new_data["cookies"] = dict(self.api.cookies)
+                        self.hass.config_entries.async_update_entry(
+                            self.config_entry, data=new_data
+                        )
+                        return await self.hass.async_add_executor_job(self.api.fetch_data)
+            except (NoAuth, CommunicationFailed) as reauth_err:
+                _LOGGER.error("Aton Storage auto-relogin failed: %s", reauth_err)
+
+            raise ConfigEntryAuthFailed(
+                "Re-authentication needed: session expired and auto-relogin failed"
+            ) from err
         except CommunicationFailed as err:
             raise UpdateFailed(f"Error communicating with API: {err}") from err
 
